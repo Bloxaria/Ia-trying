@@ -553,11 +553,6 @@ class $modify(IaPauseLayer, PauseLayer) {
         if (state.aiEnabled) {
             state.attemptInvalidated = true;
             state.analysis = LevelAnalysis{};
-            state.analysis.phase = ScanPhase::Scanning;
-
-            if (auto* playLayer = PlayLayer::get()) {
-                static_cast<IaPlayLayer*>(playLayer)->runImmediateScan();
-            }
         } else {
             state.analysis = LevelAnalysis{};
         }
