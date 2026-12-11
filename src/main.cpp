@@ -3,7 +3,6 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <algorithm>
 #include <cmath>
-#include <string>
 #include <vector>
 
 using namespace geode::prelude;
@@ -11,7 +10,7 @@ using namespace geode::prelude;
 namespace {
     constexpr CCPoint DEFAULT_AI_POS = { 0.f, 0.f };
     constexpr float MIN_LOOKAHEAD_SECONDS = 10.0f;
-    constexpr int MAX_OBJECTS_PER_FRAME_SCAN = 2500;
+    constexpr int MAX_SCAN_OBJECTS = 50000;
 
     enum class BotGamemode {
         Cube,
@@ -36,7 +35,7 @@ namespace {
         float holdSeconds = 0.10f;
         bool requireGround = true;
         bool executed = false;
-        const char* kind = "tap"; // "tap", "hold", "release"
+        const char* kind = "tap"; // "tap", "hold", "orb"
     };
 
     struct LevelAnalysis {
@@ -58,7 +57,7 @@ namespace {
         bool moveModeActive = false;
         CCPoint buttonOffset = DEFAULT_AI_POS;
 
-        // Analyse rapide & exécution pré-calculée
+        // Analyse & exécution pré-calculée
         LevelAnalysis analysis;
         bool aiHoldingInput = false;
         float holdRemaining = 0.f;
@@ -184,7 +183,7 @@ class $modify(IaPlayLayer, PlayLayer) {
         resetLevelSessionState();
     }
 
-    void startQuickLevelScan() {
+    void runImmediateScan() {
         auto& state = getBotState();
         auto& analysis = state.analysis;
         auto* player = this->m_player1;
@@ -194,16 +193,8 @@ class $modify(IaPlayLayer, PlayLayer) {
         analysis.progress = 0.f;
         analysis.phase = ScanPhase::Scanning;
         analysis.detectedMode = (player && player->m_isShip) ? BotGamemode::Ship : BotGamemode::Cube;
-
         analysis.totalObjects = (this->m_objects) ? static_cast<int>(this->m_objects->count()) : 0;
-    }
 
-    void stepQuickLevelScan() {
-        auto& state = getBotState();
-        auto& analysis = state.analysis;
-        if (analysis.phase != ScanPhase::Scanning) return;
-
-        auto* player = this->m_player1;
         if (!player || !this->m_objects || analysis.totalObjects <= 0) {
             analysis.progress = 1.f;
             analysis.phase = ScanPhase::Ready;
@@ -220,9 +211,9 @@ class $modify(IaPlayLayer, PlayLayer) {
         float playerX = player->getPositionX();
         float playerY = player->getPositionY();
 
-        int endIdx = std::min(analysis.totalObjects, analysis.scannedIndex + MAX_OBJECTS_PER_FRAME_SCAN);
+        int endIdx = std::min(analysis.totalObjects, MAX_SCAN_OBJECTS);
 
-        for (int i = analysis.scannedIndex; i < endIdx; ++i) {
+        for (int i = 0; i < endIdx; ++i) {
             auto* obj = static_cast<GameObject*>(this->m_objects->objectAtIndex(i));
             if (!obj) continue;
 
@@ -259,16 +250,15 @@ class $modify(IaPlayLayer, PlayLayer) {
             }
         }
 
-        analysis.scannedIndex = endIdx;
-        analysis.progress = static_cast<float>(analysis.scannedIndex) / static_cast<float>(analysis.totalObjects);
+        std::sort(analysis.moves.begin(), analysis.moves.end(), [](const PlannedMove& a, const PlannedMove& b) {
+            return a.startX < b.startX;
+        });
 
-        if (analysis.scannedIndex >= analysis.totalObjects) {
-            std::sort(analysis.moves.begin(), analysis.moves.end(), [](const PlannedMove& a, const PlannedMove& b) {
-                return a.startX < b.startX;
-            });
-            analysis.progress = 1.f;
-            analysis.phase = ScanPhase::Ready;
-        }
+        analysis.scannedIndex = endIdx;
+        analysis.progress = 1.f;
+        analysis.phase = ScanPhase::Ready;
+        log::info("[IA {}] Scan termine : {} mouvements prepares (horizon={:.1f}s)",
+            modeToName(analysis.detectedMode), analysis.moves.size(), horizon);
     }
 
     void pushJumpInput(float holdSec) {
@@ -306,11 +296,8 @@ class $modify(IaPlayLayer, PlayLayer) {
         state.attemptInvalidated = true;
         blockProgressionSave();
 
-        if (analysis.phase == ScanPhase::Idle) {
-            startQuickLevelScan();
-        }
-        if (analysis.phase == ScanPhase::Scanning) {
-            stepQuickLevelScan();
+        if (analysis.phase == ScanPhase::Idle || analysis.phase == ScanPhase::Scanning) {
+            runImmediateScan();
         }
 
         if (state.actionCooldown > 0.f) {
@@ -424,7 +411,6 @@ class $modify(IaPauseLayer, PauseLayer) {
         menu->addChild(btnX);
         fields->m_confirmBtn = btnX;
 
-        // Statut d'analyse rapide + bouton Annuler + confirmation Oui / Non
         auto label = CCLabelBMFont::create("", "bigFont.fnt");
         label->setScale(0.38f);
         label->setPosition({ winSize.width * 0.5f, winSize.height * 0.82f });
@@ -568,6 +554,10 @@ class $modify(IaPauseLayer, PauseLayer) {
             state.attemptInvalidated = true;
             state.analysis = LevelAnalysis{};
             state.analysis.phase = ScanPhase::Scanning;
+
+            if (auto* playLayer = PlayLayer::get()) {
+                static_cast<IaPlayLayer*>(playLayer)->runImmediateScan();
+            }
         } else {
             state.analysis = LevelAnalysis{};
         }
