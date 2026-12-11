@@ -1,17 +1,19 @@
 {
-	"geode": "6.0.0",
-	"gd": {
-		"win": "2.2091",
-		"android": "2.2091",
-		"mac": "2.2091",
-		"ios": "2.2091"
-	},
-	"id": "hxnaksoo.ia-trying",
-	"name": "Ia trying",
-	"version": "v1.0.0",
-	"developer": "hxnaksoo",
-	"description": "ia qui essaye de réussir le niveau gd pour savoir si il est possible/presque impossible ou totalement impossible",
-	"dependencies": {
-		"geode.node-ids": ">=v1.23.3"
-	}
+  "geode": "6.0.0",
+  "gd": "2.2091",
+  "version": "v1.0.0",
+  "id": "hxnaksoo.ia-trying",
+  "name": "Ia trying",
+  "developer": "hxnaksoo",
+  "dependencies": {
+    "geode.node-ids": ">=1.24.1"
+  },
+  "settings": {
+    "move-button": {
+      "name": "Déplacement",
+      "description": "Permet de déplacer le bouton IA en le maintenant appuyé (avec les boutons R et X).",
+      "type": "bool",
+      "default": false
+    }
+  }
 }
