@@ -8,6 +8,7 @@
   "id": "hxnaksoo.ia-trying",
   "name": "Ia trying",
   "developer": "hxnaksoo",
+  "description": "Ajoute un bouton IA avec anticipation 20s, blocage de progression et déplacement optionnel dans PauseLayer.",
   "dependencies": {
     "geode.node-ids": ">=1.24.1"
   },
