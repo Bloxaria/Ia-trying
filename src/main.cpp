@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <algorithm>
 #include <cmath>
 
 using namespace geode::prelude;
@@ -132,37 +133,51 @@ class $modify(IaPlayLayer, PlayLayer) {
 
         float currentX = player->getPositionX();
         float currentY = player->getPositionY();
-        float lookAheadDist = speedX * horizonSeconds;
-        float windowStartX = currentX + 10.f;
-        float windowEndX = currentX + std::min(lookAheadDist, 650.f);
 
-        bool hazardAhead = false;
+        // Prévision sur au moins 10-20s devant le joueur
+        float effectiveHorizon = std::max(horizonSeconds, 10.0f);
+        float lookAheadDist = speedX * effectiveHorizon;
+        float scanEndX = currentX + lookAheadDist;
+
+        // Distance à laquelle le saut doit réellement être déclenché
+        float jumpTriggerMin = 25.f;
+        float jumpTriggerMax = std::max(125.f, speedX * 0.36f);
+
+        bool shouldPressJump = false;
 
         if (this->m_objects) {
             for (auto* obj : CCArrayExt<GameObject*>(this->m_objects)) {
                 if (!obj) continue;
 
                 float ox = obj->getPositionX();
-                if (ox < windowStartX || ox > windowEndX) continue;
+                if (ox < currentX || ox > scanEndX) continue;
 
                 float oy = obj->getPositionY();
-                if (obj->m_objectType == GameObjectType::Hazard ||
-                    obj->m_objectType == GameObjectType::AnimatedHazard) {
-                    if (std::abs(oy - currentY) < 110.f) {
-                        hazardAhead = true;
-                        break;
-                    }
+                if (std::abs(oy - currentY) > 95.f) continue;
+
+                int objID = obj->m_objectID;
+                bool isSpikeOrHazard =
+                    obj->m_objectType == GameObjectType::Hazard ||
+                    obj->m_objectType == GameObjectType::AnimatedHazard ||
+                    objID == 8 || objID == 9 || objID == 39 || objID == 103;
+
+                if (!isSpikeOrHazard) continue;
+
+                float distX = ox - currentX;
+                if (distX >= jumpTriggerMin && distX <= jumpTriggerMax) {
+                    shouldPressJump = true;
+                    break;
                 }
             }
         }
 
-        if (hazardAhead && (player->m_isOnGround || player->m_isShip)) {
-            this->handleButton(true, 1, true);
-            state.aiHoldingJump = true;
-        } else if (!hazardAhead) {
-            if (state.aiHoldingJump) {
-                this->handleButton(false, 1, true);
+        if (shouldPressJump && player->m_isOnGround) {
+            if (!state.aiHoldingJump) {
+                this->handleButton(true, 1, true);
+                state.aiHoldingJump = true;
             }
+        } else if (!shouldPressJump && state.aiHoldingJump) {
+            this->handleButton(false, 1, true);
             state.aiHoldingJump = false;
         }
 
