@@ -9,8 +9,9 @@ using namespace geode::prelude;
 
 namespace {
     constexpr CCPoint DEFAULT_AI_POS = { 0.f, 0.f };
-    constexpr float MIN_LOOKAHEAD_SECONDS = 10.0f;
+    constexpr float MIN_LOOKAHEAD_SECONDS = 12.0f;
     constexpr int MAX_SCAN_OBJECTS = 50000;
+    constexpr float BASE_SPEED_1X = 311.58f; // Vitesse horizontale approx. en 1x (px/s)
 
     enum class BotGamemode {
         Cube,
@@ -32,7 +33,7 @@ namespace {
     struct PlannedMove {
         float startX = 0.f;
         float endX = 0.f;
-        float holdSeconds = 0.10f;
+        float holdSeconds = 0.11f;
         bool requireGround = true;
         bool executed = false;
         const char* kind = "tap"; // "tap", "hold", "orb"
@@ -42,6 +43,7 @@ namespace {
         ScanPhase phase = ScanPhase::Idle;
         int totalObjects = 0;
         int scannedIndex = 0;
+        float lastScanX = -999999.f;
         float progress = 0.f;
         BotGamemode detectedMode = BotGamemode::Cube;
         std::vector<PlannedMove> moves;
@@ -120,22 +122,62 @@ namespace {
         return Mod::get()->getSettingValue<bool>("move-button");
     }
 
+    float estimateHorizontalSpeed(PlayerObject* player) {
+        if (!player) return BASE_SPEED_1X;
+        float mult = std::abs(player->m_playerSpeed);
+        if (mult <= 0.05f) {
+            mult = 1.0f;
+        }
+        // Dans GD, m_playerSpeed est un multiplicateur (~0.7 à ~1.6)
+        return BASE_SPEED_1X * mult;
+    }
+
+    bool hasHitbox(GameObject* obj) {
+        if (!obj) return false;
+        CCRect rect = obj->getObjectRect();
+        return rect.size.width > 0.1f && rect.size.height > 0.1f;
+    }
+
+    bool isLethalHitboxObject(GameObject* obj) {
+        if (!obj || !hasHitbox(obj)) return false;
+
+        // Exclure les orbes/portails/décorations non létaux
+        if (obj->m_objectType == GameObjectType::Decoration ||
+            obj->m_objectType == GameObjectType::YellowJumpPad ||
+            obj->m_objectType == GameObjectType::PinkJumpPad ||
+            obj->m_objectType == GameObjectType::RedJumpPad ||
+            obj->m_objectType == GameObjectType::GravityPad) {
+            return false;
+        }
+
+        return obj->m_objectType == GameObjectType::Hazard ||
+               obj->m_objectType == GameObjectType::AnimatedHazard ||
+               obj->m_objectType == GameObjectType::Solid ||
+               obj->m_objectType == GameObjectType::Slope;
+    }
+
     bool isHazardObject(GameObject* obj) {
         if (!obj) return false;
         int id = obj->m_objectID;
         return obj->m_objectType == GameObjectType::Hazard ||
                obj->m_objectType == GameObjectType::AnimatedHazard ||
-               id == 8 || id == 9 || id == 39 || id == 103;
+               id == 8 || id == 9 || id == 39 || id == 103 ||
+               isLethalHitboxObject(obj);
     }
 
     bool isOrbObject(GameObject* obj) {
         if (!obj) return false;
-        int id = obj->m_objectID;
-        return id == 1333 || id == 1594;
+        return obj->m_objectType == GameObjectType::YellowJumpOrb ||
+               obj->m_objectType == GameObjectType::PinkJumpOrb ||
+               obj->m_objectType == GameObjectType::RedJumpOrb ||
+               obj->m_objectType == GameObjectType::GravityOrb ||
+               obj->m_objectType == GameObjectType::GreenOrb ||
+               obj->m_objectType == GameObjectType::DashOrb ||
+               obj->m_objectID == 1333 || obj->m_objectID == 1594;
     }
 
     bool isShipPortalObject(GameObject* obj) {
-        return obj && obj->m_objectID == 12;
+        return obj && (obj->m_objectID == 12 || obj->m_objectType == GameObjectType::ShipPortal);
     }
 }
 
@@ -165,6 +207,7 @@ class $modify(IaPlayLayer, PlayLayer) {
         state.aiHoldingInput = false;
         state.holdRemaining = 0.f;
         state.actionCooldown = 0.f;
+        state.analysis.lastScanX = -999999.f;
         for (auto& mv : state.analysis.moves) {
             mv.executed = false;
         }
@@ -201,11 +244,7 @@ class $modify(IaPlayLayer, PlayLayer) {
             return;
         }
 
-        float speedX = std::abs(player->m_playerSpeed);
-        if (speedX < 10.f) {
-            speedX = 310.f;
-        }
-
+        float speedX = estimateHorizontalSpeed(player);
         float horizon = std::max(state.lookaheadSeconds, MIN_LOOKAHEAD_SECONDS);
         float maxHorizonDist = speedX * horizon;
         float playerX = player->getPositionX();
@@ -217,31 +256,34 @@ class $modify(IaPlayLayer, PlayLayer) {
             auto* obj = static_cast<GameObject*>(this->m_objects->objectAtIndex(i));
             if (!obj) continue;
 
-            float ox = obj->getPositionX();
-            float oy = obj->getPositionY();
+            CCRect rect = obj->getObjectRect();
+            float ox = (rect.size.width > 0.1f) ? rect.getMidX() : obj->getPositionX();
+            float oy = (rect.size.height > 0.1f) ? rect.getMidY() : obj->getPositionY();
+            float halfW = (rect.size.width > 0.1f) ? (rect.size.width * 0.5f) : 15.f;
 
-            if (isShipPortalObject(obj) && ox >= playerX - 200.f && ox <= playerX + maxHorizonDist) {
+            if (isShipPortalObject(obj) && ox >= playerX - 250.f && ox <= playerX + maxHorizonDist) {
                 analysis.detectedMode = BotGamemode::Ship;
             }
 
-            if (ox < playerX || ox > playerX + maxHorizonDist) continue;
-            if (std::abs(oy - playerY) > 130.f) continue;
+            // Inclure les objets légèrement derrière le joueur pour couvrir le début de saut
+            if (ox + halfW < playerX - 20.f || ox - halfW > playerX + maxHorizonDist) continue;
+            if (std::abs(oy - playerY) > 160.f) continue;
 
             if (isHazardObject(obj)) {
-                float leadDist = std::clamp(speedX * 0.28f, 55.f, 135.f);
+                float leadDist = std::clamp(speedX * 0.24f, 45.f, 125.f);
                 PlannedMove mv;
-                mv.startX = std::max(playerX, ox - leadDist);
-                mv.endX = ox + 25.f;
+                mv.startX = ox - halfW - leadDist;
+                mv.endX = ox + halfW + 25.f;
                 mv.holdSeconds = (analysis.detectedMode == BotGamemode::Ship) ? 0.18f : 0.11f;
                 mv.requireGround = (analysis.detectedMode == BotGamemode::Cube);
                 mv.executed = false;
                 mv.kind = (analysis.detectedMode == BotGamemode::Ship) ? "hold" : "tap";
                 analysis.moves.push_back(mv);
             } else if (isOrbObject(obj)) {
-                float leadDist = std::clamp(speedX * 0.24f, 45.f, 115.f);
+                float leadDist = std::clamp(speedX * 0.20f, 35.f, 105.f);
                 PlannedMove mv;
-                mv.startX = std::max(playerX, ox - leadDist);
-                mv.endX = ox + 20.f;
+                mv.startX = ox - halfW - leadDist;
+                mv.endX = ox + halfW + 20.f;
                 mv.holdSeconds = 0.10f;
                 mv.requireGround = false;
                 mv.executed = false;
@@ -254,11 +296,12 @@ class $modify(IaPlayLayer, PlayLayer) {
             return a.startX < b.startX;
         });
 
+        analysis.lastScanX = playerX;
         analysis.scannedIndex = endIdx;
         analysis.progress = 1.f;
         analysis.phase = ScanPhase::Ready;
-        log::info("[IA {}] Scan termine : {} mouvements prepares (horizon={:.1f}s)",
-            modeToName(analysis.detectedMode), analysis.moves.size(), horizon);
+        log::info("[IA {}] Scan termine : {} mouvements prepares (vitesse~{:.1f} px/s)",
+            modeToName(analysis.detectedMode), analysis.moves.size(), speedX);
     }
 
     void pushJumpInput(float holdSec) {
@@ -296,7 +339,16 @@ class $modify(IaPlayLayer, PlayLayer) {
         state.attemptInvalidated = true;
         blockProgressionSave();
 
-        if (analysis.phase == ScanPhase::Idle || analysis.phase == ScanPhase::Scanning) {
+        auto* player = this->m_player1;
+        if (!player) return;
+
+        float px = player->getPositionX();
+        float speedX = estimateHorizontalSpeed(player);
+
+        // Rescanne régulièrement quand le joueur avance pour garder l'horizon à jour
+        if (analysis.phase == ScanPhase::Idle ||
+            analysis.phase == ScanPhase::Scanning ||
+            std::abs(px - analysis.lastScanX) > speedX * 3.0f) {
             runImmediateScan();
         }
 
@@ -311,18 +363,16 @@ class $modify(IaPlayLayer, PlayLayer) {
             }
         }
 
-        auto* player = this->m_player1;
-        if (!player) return;
-
-        float px = player->getPositionX();
         for (auto& mv : analysis.moves) {
             if (mv.executed) continue;
             if (px >= mv.startX && px <= mv.endX) {
-                bool okGround = !mv.requireGround || player->m_isOnGround;
+                // En Cube, on saute si au sol ; si on est déjà très proche de l'obstacle, on tente quand même
+                bool nearObstacle = (px >= mv.endX - 35.f);
+                bool okGround = !mv.requireGround || player->m_isOnGround || nearObstacle;
                 if (okGround && state.actionCooldown <= 0.f) {
                     pushJumpInput(mv.holdSeconds);
                     mv.executed = true;
-                    state.actionCooldown = 0.12f;
+                    state.actionCooldown = 0.11f;
                     break;
                 }
             } else if (px > mv.endX) {
