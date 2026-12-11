@@ -33,7 +33,6 @@ namespace {
         float startX = 0.f;
         float endX = 0.f;
         float holdSeconds = 0.10f;
-        bool requireGround = true;
         bool executed = false;
         const char* kind = "tap"; // "tap", "hold", "orb"
     };
@@ -233,7 +232,6 @@ class $modify(IaPlayLayer, PlayLayer) {
                 mv.startX = std::max(playerX, ox - leadDist);
                 mv.endX = ox + 25.f;
                 mv.holdSeconds = (analysis.detectedMode == BotGamemode::Ship) ? 0.18f : 0.11f;
-                mv.requireGround = (analysis.detectedMode == BotGamemode::Cube);
                 mv.executed = false;
                 mv.kind = (analysis.detectedMode == BotGamemode::Ship) ? "hold" : "tap";
                 analysis.moves.push_back(mv);
@@ -243,7 +241,6 @@ class $modify(IaPlayLayer, PlayLayer) {
                 mv.startX = std::max(playerX, ox - leadDist);
                 mv.endX = ox + 20.f;
                 mv.holdSeconds = 0.10f;
-                mv.requireGround = false;
                 mv.executed = false;
                 mv.kind = "orb";
                 analysis.moves.push_back(mv);
@@ -259,6 +256,9 @@ class $modify(IaPlayLayer, PlayLayer) {
         analysis.phase = ScanPhase::Ready;
         log::info("[IA {}] Scan termine : {} mouvements prepares (horizon={:.1f}s)",
             modeToName(analysis.detectedMode), analysis.moves.size(), horizon);
+        if (analysis.moves.empty()) {
+            log::warn("[IA] Aucun obstacle reconnu devant le joueur; aucun clic ne sera programme.");
+        }
     }
 
     void pushJumpInput(float holdSec) {
@@ -318,11 +318,11 @@ class $modify(IaPlayLayer, PlayLayer) {
         for (auto& mv : analysis.moves) {
             if (mv.executed) continue;
             if (px >= mv.startX && px <= mv.endX) {
-                bool okGround = !mv.requireGround || player->m_isOnGround;
-                if (okGround && state.actionCooldown <= 0.f) {
+                if (state.actionCooldown <= 0.f) {
                     pushJumpInput(mv.holdSeconds);
                     mv.executed = true;
                     state.actionCooldown = 0.12f;
+                    log::info("[IA] Clic envoye ({}) a x={:.1f}", mv.kind, px);
                     break;
                 }
             } else if (px > mv.endX) {
