@@ -17,8 +17,7 @@ namespace {
         bool isDraggingButton = false;
         bool moveModeActive = false;
         CCPoint buttonOffset = DEFAULT_AI_POS;
-        CCPoint dragStartTouch = { 0.f, 0.f };
-        CCPoint dragStartOffset = { 0.f, 0.f };
+        float dragStartElapsed = 0.f;
 
         // État d'input simulé par l'IA
         bool aiHoldingJump = false;
@@ -34,9 +33,7 @@ namespace {
         state.aiEnabled = false;
         state.moveModeActive = false;
         state.isDraggingButton = false;
-        if (state.aiHoldingJump) {
-            state.aiHoldingJump = false;
-        }
+        state.aiHoldingJump = false;
     }
 
     void styleAiSprite(ButtonSprite* spr, bool active) {
@@ -84,18 +81,10 @@ class $modify(IaPlayLayer, PlayLayer) {
         PlayLayer::resetLevel();
         auto& state = getBotState();
         state.attemptInvalidated = false;
-        if (state.aiHoldingJump && this->m_player1) {
-            this->releaseButton(1, true);
-            state.aiHoldingJump = false;
-        }
+        state.aiHoldingJump = false;
     }
 
     void onQuit() {
-        auto& state = getBotState();
-        if (state.aiHoldingJump && this->m_player1) {
-            this->releaseButton(1, true);
-        }
-        state.attemptInvalidated = false;
         resetLevelSessionState();
         PlayLayer::onQuit();
     }
@@ -111,8 +100,7 @@ class $modify(IaPlayLayer, PlayLayer) {
         if (state.aiEnabled) {
             state.attemptInvalidated = true;
             runLookaheadAndAct(dt, state.lookaheadSeconds);
-        } else if (state.aiHoldingJump) {
-            this->releaseButton(1, true);
+        } else {
             state.aiHoldingJump = false;
         }
 
@@ -127,34 +115,30 @@ class $modify(IaPlayLayer, PlayLayer) {
 
         auto& state = getBotState();
 
-        // Estimation de la distance parcourue sur les `horizonSeconds` (20s) à venir
         float speedX = std::abs(player->m_playerSpeed);
         if (speedX < 10.f) {
-            speedX = 310.f; // vitesse normale de base GD en unités/s
+            speedX = 310.f;
         }
 
         float currentX = player->getPositionX();
         float currentY = player->getPositionY();
         float lookAheadDist = speedX * horizonSeconds;
-        float windowStartX = currentX + 12.f;
-        float windowEndX = currentX + std::min(lookAheadDist, 950.f);
+        float windowStartX = currentX + 10.f;
+        float windowEndX = currentX + std::min(lookAheadDist, 650.f);
 
         bool hazardAhead = false;
 
         if (this->m_objects) {
-            CCObject* obj = nullptr;
-            CCARRAY_FOREACH(this->m_objects, obj) {
-                auto* gameObj = typeinfo_cast<GameObject*>(obj);
-                if (!gameObj) continue;
+            for (auto* obj : CCArrayExt<GameObject*>(this->m_objects)) {
+                if (!obj) continue;
 
-                float ox = gameObj->getPositionX();
+                float ox = obj->getPositionX();
                 if (ox < windowStartX || ox > windowEndX) continue;
 
-                float oy = gameObj->getPositionY();
-                // Détection de danger (pics / scies / obstacles de type hazard)
-                if (gameObj->m_objectType == GameObjectType::Hazard ||
-                    gameObj->m_objectType == GameObjectType::AnimatedHazard) {
-                    if (std::abs(oy - currentY) < 120.f) {
+                float oy = obj->getPositionY();
+                if (obj->m_objectType == GameObjectType::Hazard ||
+                    obj->m_objectType == GameObjectType::AnimatedHazard) {
+                    if (std::abs(oy - currentY) < 110.f) {
                         hazardAhead = true;
                         break;
                     }
@@ -162,14 +146,10 @@ class $modify(IaPlayLayer, PlayLayer) {
             }
         }
 
-        // Si un obstacle est détecté dans la fenêtre d'anticipation et que le joueur est au sol / prêt
-        bool shouldJump = hazardAhead && (player->m_isOnGround || player->m_isShip || player->m_isUFO || player->m_isBall || player->m_isWave);
-
-        if (shouldJump && !state.aiHoldingJump) {
-            this->pushButton(1, true);
+        if (hazardAhead && (player->m_isOnGround || player->m_isShip)) {
+            player->jump();
             state.aiHoldingJump = true;
-        } else if (!shouldJump && state.aiHoldingJump && !player->m_isShip && !player->m_isWave) {
-            this->releaseButton(1, true);
+        } else if (!hazardAhead) {
             state.aiHoldingJump = false;
         }
 
@@ -177,7 +157,6 @@ class $modify(IaPlayLayer, PlayLayer) {
     }
 
     void blockProgressionSave() {
-        // Marque la tentative comme non-valide pour la progression normale
         this->m_isPracticeMode = true;
     }
 };
@@ -188,7 +167,6 @@ class $modify(IaPauseLayer, PauseLayer) {
         CCMenuItemSpriteExtra* m_aiBtn = nullptr;
         CCMenuItemSpriteExtra* m_resetBtn = nullptr;
         CCMenuItemSpriteExtra* m_confirmBtn = nullptr;
-        CCScheduler* m_holdScheduler = nullptr;
         float m_holdElapsed = 0.f;
         bool m_holdTriggered = false;
         bool m_touchingAi = false;
@@ -198,7 +176,6 @@ class $modify(IaPauseLayer, PauseLayer) {
         PauseLayer::customSetup();
 
         auto& state = getBotState();
-        // À chaque ouverture du menu pause, l'IA repart en doré/vert si non active sur le niveau
         auto* fields = m_fields.self();
 
         auto menu = CCMenu::create();
@@ -230,7 +207,7 @@ class $modify(IaPauseLayer, PauseLayer) {
         menu->addChild(btn);
         fields->m_aiBtn = btn;
 
-        // Bouton R (reset position de base du mod)
+        // Bouton R : remet le déplacement à la position de base du mod
         auto sprR = ButtonSprite::create("R", "goldFont.fnt", "GJ_button_01.png", 0.75f);
         auto btnR = CCMenuItemSpriteExtra::create(
             sprR,
@@ -242,7 +219,7 @@ class $modify(IaPauseLayer, PauseLayer) {
         menu->addChild(btnR);
         fields->m_resetBtn = btnR;
 
-        // Bouton X (valider / quitter le mode déplacement)
+        // Bouton X : valide / quitte le mode déplacement
         auto sprX = ButtonSprite::create("X", "goldFont.fnt", "GJ_button_04.png", 0.75f);
         if (sprX) {
             sprX->setColor({ 255, 90, 90 });
@@ -284,7 +261,6 @@ class $modify(IaPauseLayer, PauseLayer) {
             return;
         }
 
-        // Détection du maintien (hold > 0.35s) si l'utilisateur appuie sur le bouton IA
         if (fields->m_aiBtn->isSelected()) {
             if (!fields->m_touchingAi) {
                 fields->m_touchingAi = true;
@@ -312,14 +288,12 @@ class $modify(IaPauseLayer, PauseLayer) {
         auto* fields = m_fields.self();
         auto& state = getBotState();
 
-        // Si le hold vient d'activer le mode déplacement, on ne toggle pas l'IA sur le relâchement
         if (fields->m_holdTriggered) {
             fields->m_holdTriggered = false;
             return;
         }
 
         if (state.moveModeActive) {
-            // En mode déplacement, déplacer le bouton vers le centre/décalage ou cliquer sur R / X
             return;
         }
 
