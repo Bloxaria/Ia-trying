@@ -3,6 +3,7 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <vector>
 
 using namespace geode::prelude;
@@ -10,6 +11,7 @@ using namespace geode::prelude;
 namespace {
     constexpr CCPoint DEFAULT_AI_POS = { 0.f, 0.f };
     constexpr float MIN_LOOKAHEAD_SECONDS = 10.0f;
+    constexpr int MAX_OBJECTS_PER_FRAME_SCAN = 2500;
 
     enum class BotGamemode {
         Cube,
@@ -21,28 +23,29 @@ namespace {
         Orbit
     };
 
-    enum class ObjectRole {
-        Ignore,
-        Hazard,
-        Orb,
-        Portal
+    enum class ScanPhase {
+        Idle,
+        Scanning,
+        Ready,
+        CancellingConfirm
     };
 
-    struct PlannedAction {
-        float timeUntilTrigger = 999.f;
-        float holdDuration = 0.10f;
+    struct PlannedMove {
+        float startX = 0.f;
+        float endX = 0.f;
+        float holdSeconds = 0.10f;
         bool requireGround = true;
-        bool allowAirOrb = false;
-        const char* reason = "hazard";
+        bool executed = false;
+        const char* kind = "tap"; // "tap", "hold", "release"
     };
 
-    struct MindState {
-        BotGamemode activeMode = BotGamemode::Cube;
-        float horizonSeconds = 20.0f;
-        int scannedObjectsCount = 0;
-        int movingObjectsCount = 0;
-        float nextHazardSeconds = 999.f;
-        std::vector<PlannedAction> queue;
+    struct LevelAnalysis {
+        ScanPhase phase = ScanPhase::Idle;
+        int totalObjects = 0;
+        int scannedIndex = 0;
+        float progress = 0.f;
+        BotGamemode detectedMode = BotGamemode::Cube;
+        std::vector<PlannedMove> moves;
     };
 
     struct BotState {
@@ -50,13 +53,15 @@ namespace {
         bool attemptInvalidated = false;
         float lookaheadSeconds = 20.0f;
 
+        // Déplacement du bouton IA
         bool isDraggingButton = false;
         bool moveModeActive = false;
         CCPoint buttonOffset = DEFAULT_AI_POS;
 
-        MindState mind;
+        // Analyse rapide & exécution pré-calculée
+        LevelAnalysis analysis;
         bool aiHoldingInput = false;
-        float currentHoldRemaining = 0.f;
+        float holdRemaining = 0.f;
         float actionCooldown = 0.f;
     };
 
@@ -84,12 +89,9 @@ namespace {
         state.moveModeActive = false;
         state.isDraggingButton = false;
         state.aiHoldingInput = false;
-        state.currentHoldRemaining = 0.f;
+        state.holdRemaining = 0.f;
         state.actionCooldown = 0.f;
-        state.mind.queue.clear();
-        state.mind.scannedObjectsCount = 0;
-        state.mind.movingObjectsCount = 0;
-        state.mind.nextHazardSeconds = 999.f;
+        state.analysis = LevelAnalysis{};
     }
 
     void styleAiSprite(ButtonSprite* spr, bool active) {
@@ -119,33 +121,22 @@ namespace {
         return Mod::get()->getSettingValue<bool>("move-button");
     }
 
-    ObjectRole classifyRole(GameObject* obj, bool& outIsShipPortal, bool& outIsOrbit) {
-        outIsShipPortal = false;
-        outIsOrbit = false;
-        if (!obj) return ObjectRole::Ignore;
-
+    bool isHazardObject(GameObject* obj) {
+        if (!obj) return false;
         int id = obj->m_objectID;
+        return obj->m_objectType == GameObjectType::Hazard ||
+               obj->m_objectType == GameObjectType::AnimatedHazard ||
+               id == 8 || id == 9 || id == 39 || id == 103;
+    }
 
-        if (id == 12) {
-            outIsShipPortal = true;
-            return ObjectRole::Portal;
-        }
-        if (obj->m_objectType == GameObjectType::InverseGravityPortal ||
-            obj->m_objectType == GameObjectType::NormalGravityPortal) {
-            return ObjectRole::Portal;
-        }
+    bool isOrbObject(GameObject* obj) {
+        if (!obj) return false;
+        int id = obj->m_objectID;
+        return id == 1333 || id == 1594;
+    }
 
-        if (id == 1333 || id == 1594) {
-            return ObjectRole::Orb;
-        }
-
-        if (obj->m_objectType == GameObjectType::Hazard ||
-            obj->m_objectType == GameObjectType::AnimatedHazard ||
-            id == 8 || id == 9 || id == 39 || id == 103) {
-            return ObjectRole::Hazard;
-        }
-
-        return ObjectRole::Ignore;
+    bool isShipPortalObject(GameObject* obj) {
+        return obj && obj->m_objectID == 12;
     }
 }
 
@@ -159,10 +150,9 @@ class $modify(IaPlayLayer, PlayLayer) {
         state.aiEnabled = false;
         state.moveModeActive = false;
         state.aiHoldingInput = false;
-        state.currentHoldRemaining = 0.f;
+        state.holdRemaining = 0.f;
         state.actionCooldown = 0.f;
-        state.mind = MindState{};
-        state.mind.horizonSeconds = std::max(state.lookaheadSeconds, MIN_LOOKAHEAD_SECONDS);
+        state.analysis = LevelAnalysis{};
         return true;
     }
 
@@ -174,10 +164,11 @@ class $modify(IaPlayLayer, PlayLayer) {
         PlayLayer::resetLevel();
         state.attemptInvalidated = false;
         state.aiHoldingInput = false;
-        state.currentHoldRemaining = 0.f;
+        state.holdRemaining = 0.f;
         state.actionCooldown = 0.f;
-        state.mind.queue.clear();
-        state.mind.nextHazardSeconds = 999.f;
+        for (auto& mv : state.analysis.moves) {
+            mv.executed = false;
+        }
     }
 
     void onQuit() {
@@ -193,168 +184,162 @@ class $modify(IaPlayLayer, PlayLayer) {
         resetLevelSessionState();
     }
 
-    void update(float dt) {
-        PlayLayer::update(dt);
-
+    void startQuickLevelScan() {
         auto& state = getBotState();
-        if (state.aiEnabled) {
-            state.attemptInvalidated = true;
-            syncMode(this->m_player1);
-            buildPlanAndExecute(dt, state.lookaheadSeconds);
-        } else {
-            releaseInputIfHolding();
-        }
-
-        if (state.attemptInvalidated) {
-            blockProgressionSave();
-        }
-    }
-
-    void syncMode(PlayerObject* player) {
-        auto& mind = getBotState().mind;
-        if (!player) return;
-
-        if (player->m_isShip) {
-            mind.activeMode = BotGamemode::Ship;
-        } else if (mind.activeMode != BotGamemode::Orbit) {
-            mind.activeMode = BotGamemode::Cube;
-        }
-    }
-
-    void pushInput(float holdSec) {
-        auto& state = getBotState();
-        if (!state.aiHoldingInput) {
-            this->handleButton(true, 1, true);
-            state.aiHoldingInput = true;
-            log::info("[IA {}] PUSH (hold={:.2f}s, nextHazard={:.2f}s)",
-                modeToName(state.mind.activeMode), holdSec, state.mind.nextHazardSeconds);
-        }
-        state.currentHoldRemaining = std::max(state.currentHoldRemaining, holdSec);
-    }
-
-    void releaseInputIfHolding() {
-        auto& state = getBotState();
-        if (state.aiHoldingInput) {
-            this->handleButton(false, 1, true);
-            state.aiHoldingInput = false;
-            state.currentHoldRemaining = 0.f;
-            log::info("[IA {}] RELEASE", modeToName(state.mind.activeMode));
-        }
-    }
-
-    void buildPlanAndExecute(float dt, float requestedHorizon) {
+        auto& analysis = state.analysis;
         auto* player = this->m_player1;
-        if (!player) return;
 
+        analysis.moves.clear();
+        analysis.scannedIndex = 0;
+        analysis.progress = 0.f;
+        analysis.phase = ScanPhase::Scanning;
+        analysis.detectedMode = (player && player->m_isShip) ? BotGamemode::Ship : BotGamemode::Cube;
+
+        analysis.totalObjects = (this->m_objects) ? static_cast<int>(this->m_objects->count()) : 0;
+    }
+
+    void stepQuickLevelScan() {
         auto& state = getBotState();
-        auto& mind = state.mind;
+        auto& analysis = state.analysis;
+        if (analysis.phase != ScanPhase::Scanning) return;
 
-        if (state.actionCooldown > 0.f) {
-            state.actionCooldown = std::max(0.f, state.actionCooldown - dt);
+        auto* player = this->m_player1;
+        if (!player || !this->m_objects || analysis.totalObjects <= 0) {
+            analysis.progress = 1.f;
+            analysis.phase = ScanPhase::Ready;
+            return;
         }
-
-        if (state.aiHoldingInput) {
-            state.currentHoldRemaining -= dt;
-            if (state.currentHoldRemaining <= 0.f) {
-                releaseInputIfHolding();
-            }
-        }
-
-        float horizon = std::max(requestedHorizon, MIN_LOOKAHEAD_SECONDS);
-        mind.horizonSeconds = horizon;
-        mind.queue.clear();
-        mind.scannedObjectsCount = 0;
-        mind.movingObjectsCount = 0;
-        mind.nextHazardSeconds = 999.f;
 
         float speedX = std::abs(player->m_playerSpeed);
         if (speedX < 10.f) {
             speedX = 310.f;
         }
 
-        float currentX = player->getPositionX();
-        float currentY = player->getPositionY();
-        float maxScanDist = speedX * horizon;
+        float horizon = std::max(state.lookaheadSeconds, MIN_LOOKAHEAD_SECONDS);
+        float maxHorizonDist = speedX * horizon;
+        float playerX = player->getPositionX();
+        float playerY = player->getPositionY();
 
-        if (this->m_objects) {
-            for (auto* obj : CCArrayExt<GameObject*>(this->m_objects)) {
-                if (!obj) continue;
-                mind.scannedObjectsCount++;
+        int endIdx = std::min(analysis.totalObjects, analysis.scannedIndex + MAX_OBJECTS_PER_FRAME_SCAN);
 
-                float ox = obj->getPositionX();
-                float oy = obj->getPositionY();
+        for (int i = analysis.scannedIndex; i < endIdx; ++i) {
+            auto* obj = static_cast<GameObject*>(this->m_objects->objectAtIndex(i));
+            if (!obj) continue;
 
-                float velX = 0.f;
-                float velY = 0.f;
+            float ox = obj->getPositionX();
+            float oy = obj->getPositionY();
 
-                float relSpeed = speedX - velX;
-                if (relSpeed < 40.f) {
-                    relSpeed = speedX;
-                }
+            if (isShipPortalObject(obj) && ox >= playerX - 200.f && ox <= playerX + maxHorizonDist) {
+                analysis.detectedMode = BotGamemode::Ship;
+            }
 
-                float distX = ox - currentX;
-                if (distX < -15.f || distX > maxScanDist) continue;
+            if (ox < playerX || ox > playerX + maxHorizonDist) continue;
+            if (std::abs(oy - playerY) > 130.f) continue;
 
-                float etaSeconds = std::max(0.f, distX / relSpeed);
-                float predictedY = oy + (velY * etaSeconds);
-
-                bool isShipPortal = false;
-                bool isOrbit = false;
-                ObjectRole role = classifyRole(obj, isShipPortal, isOrbit);
-                if (role == ObjectRole::Ignore) continue;
-
-                if (role == ObjectRole::Portal) {
-                    if (isShipPortal && etaSeconds <= 3.0f) {
-                        mind.activeMode = BotGamemode::Ship;
-                    } else if (isOrbit && etaSeconds <= 3.0f) {
-                        mind.activeMode = BotGamemode::Orbit;
-                    }
-                    continue;
-                }
-
-                if (std::abs(predictedY - currentY) > 125.f) continue;
-
-                if (role == ObjectRole::Hazard) {
-                    mind.nextHazardSeconds = std::min(mind.nextHazardSeconds, etaSeconds);
-
-                    float jumpLeadDist = std::clamp(speedX * 0.28f, 55.f, 135.f);
-                    if (distX >= 18.f && distX <= jumpLeadDist) {
-                        PlannedAction act;
-                        act.timeUntilTrigger = etaSeconds;
-                        act.holdDuration = (mind.activeMode == BotGamemode::Ship) ? 0.18f : 0.11f;
-                        act.requireGround = (mind.activeMode == BotGamemode::Cube);
-                        act.allowAirOrb = false;
-                        act.reason = "hazard";
-                        mind.queue.push_back(act);
-                    }
-                } else if (role == ObjectRole::Orb) {
-                    float orbLeadDist = std::clamp(speedX * 0.25f, 45.f, 120.f);
-                    if (distX >= 15.f && distX <= orbLeadDist) {
-                        PlannedAction act;
-                        act.timeUntilTrigger = etaSeconds;
-                        act.holdDuration = 0.10f;
-                        act.requireGround = false;
-                        act.allowAirOrb = true;
-                        act.reason = "orb";
-                        mind.queue.push_back(act);
-                    }
-                }
+            if (isHazardObject(obj)) {
+                float leadDist = std::clamp(speedX * 0.28f, 55.f, 135.f);
+                PlannedMove mv;
+                mv.startX = std::max(playerX, ox - leadDist);
+                mv.endX = ox + 25.f;
+                mv.holdSeconds = (analysis.detectedMode == BotGamemode::Ship) ? 0.18f : 0.11f;
+                mv.requireGround = (analysis.detectedMode == BotGamemode::Cube);
+                mv.executed = false;
+                mv.kind = (analysis.detectedMode == BotGamemode::Ship) ? "hold" : "tap";
+                analysis.moves.push_back(mv);
+            } else if (isOrbObject(obj)) {
+                float leadDist = std::clamp(speedX * 0.24f, 45.f, 115.f);
+                PlannedMove mv;
+                mv.startX = std::max(playerX, ox - leadDist);
+                mv.endX = ox + 20.f;
+                mv.holdSeconds = 0.10f;
+                mv.requireGround = false;
+                mv.executed = false;
+                mv.kind = "orb";
+                analysis.moves.push_back(mv);
             }
         }
 
-        std::sort(mind.queue.begin(), mind.queue.end(), [](const PlannedAction& a, const PlannedAction& b) {
-            return a.timeUntilTrigger < b.timeUntilTrigger;
-        });
+        analysis.scannedIndex = endIdx;
+        analysis.progress = static_cast<float>(analysis.scannedIndex) / static_cast<float>(analysis.totalObjects);
 
-        if (!mind.queue.empty() && state.actionCooldown <= 0.f) {
-            const auto& nextAct = mind.queue.front();
-            bool canAct = true;
-            if (nextAct.requireGround && !nextAct.allowAirOrb && mind.activeMode == BotGamemode::Cube) {
-                canAct = player->m_isOnGround;
+        if (analysis.scannedIndex >= analysis.totalObjects) {
+            std::sort(analysis.moves.begin(), analysis.moves.end(), [](const PlannedMove& a, const PlannedMove& b) {
+                return a.startX < b.startX;
+            });
+            analysis.progress = 1.f;
+            analysis.phase = ScanPhase::Ready;
+        }
+    }
+
+    void pushJumpInput(float holdSec) {
+        auto& state = getBotState();
+        if (!state.aiHoldingInput) {
+            this->handleButton(true, 1, true);
+            state.aiHoldingInput = true;
+        }
+        state.holdRemaining = std::max(state.holdRemaining, holdSec);
+    }
+
+    void releaseJumpInput() {
+        auto& state = getBotState();
+        if (state.aiHoldingInput) {
+            this->handleButton(false, 1, true);
+            state.aiHoldingInput = false;
+            state.holdRemaining = 0.f;
+        }
+    }
+
+    void update(float dt) {
+        PlayLayer::update(dt);
+
+        auto& state = getBotState();
+        auto& analysis = state.analysis;
+
+        if (!state.aiEnabled || analysis.phase == ScanPhase::CancellingConfirm) {
+            releaseJumpInput();
+            if (state.attemptInvalidated) {
+                blockProgressionSave();
             }
-            if (canAct) {
-                pushInput(nextAct.holdDuration);
-                state.actionCooldown = 0.12f;
+            return;
+        }
+
+        state.attemptInvalidated = true;
+        blockProgressionSave();
+
+        if (analysis.phase == ScanPhase::Idle) {
+            startQuickLevelScan();
+        }
+        if (analysis.phase == ScanPhase::Scanning) {
+            stepQuickLevelScan();
+        }
+
+        if (state.actionCooldown > 0.f) {
+            state.actionCooldown = std::max(0.f, state.actionCooldown - dt);
+        }
+
+        if (state.aiHoldingInput) {
+            state.holdRemaining -= dt;
+            if (state.holdRemaining <= 0.f) {
+                releaseJumpInput();
+            }
+        }
+
+        auto* player = this->m_player1;
+        if (!player) return;
+
+        float px = player->getPositionX();
+        for (auto& mv : analysis.moves) {
+            if (mv.executed) continue;
+            if (px >= mv.startX && px <= mv.endX) {
+                bool okGround = !mv.requireGround || player->m_isOnGround;
+                if (okGround && state.actionCooldown <= 0.f) {
+                    pushJumpInput(mv.holdSeconds);
+                    mv.executed = true;
+                    state.actionCooldown = 0.12f;
+                    break;
+                }
+            } else if (px > mv.endX) {
+                mv.executed = true;
             }
         }
     }
@@ -370,6 +355,10 @@ class $modify(IaPauseLayer, PauseLayer) {
         CCMenuItemSpriteExtra* m_aiBtn = nullptr;
         CCMenuItemSpriteExtra* m_resetBtn = nullptr;
         CCMenuItemSpriteExtra* m_confirmBtn = nullptr;
+        CCMenuItemSpriteExtra* m_cancelBtn = nullptr;
+        CCMenuItemSpriteExtra* m_yesCancelBtn = nullptr;
+        CCMenuItemSpriteExtra* m_noCancelBtn = nullptr;
+        CCLabelBMFont* m_statusLabel = nullptr;
         float m_holdElapsed = 0.f;
         bool m_holdTriggered = false;
         bool m_touchingAi = false;
@@ -435,9 +424,83 @@ class $modify(IaPauseLayer, PauseLayer) {
         menu->addChild(btnX);
         fields->m_confirmBtn = btnX;
 
+        // Statut d'analyse rapide + bouton Annuler + confirmation Oui / Non
+        auto label = CCLabelBMFont::create("", "bigFont.fnt");
+        label->setScale(0.38f);
+        label->setPosition({ winSize.width * 0.5f, winSize.height * 0.82f });
+        label->setVisible(false);
+        this->addChild(label, 105);
+        fields->m_statusLabel = label;
+
+        auto sprCancel = ButtonSprite::create("Annuler", "goldFont.fnt", "GJ_button_01.png", 0.65f);
+        auto btnCancel = CCMenuItemSpriteExtra::create(
+            sprCancel,
+            this,
+            menu_selector(IaPauseLayer::onRequestCancel)
+        );
+        btnCancel->setPosition({ winSize.width * 0.5f, winSize.height * 0.74f });
+        btnCancel->setVisible(false);
+        menu->addChild(btnCancel);
+        fields->m_cancelBtn = btnCancel;
+
+        auto sprYes = ButtonSprite::create("Oui", "goldFont.fnt", "GJ_button_04.png", 0.65f);
+        auto btnYes = CCMenuItemSpriteExtra::create(
+            sprYes,
+            this,
+            menu_selector(IaPauseLayer::onConfirmCancelYes)
+        );
+        btnYes->setPosition({ winSize.width * 0.5f - 45.f, winSize.height * 0.74f });
+        btnYes->setVisible(false);
+        menu->addChild(btnYes);
+        fields->m_yesCancelBtn = btnYes;
+
+        auto sprNo = ButtonSprite::create("Non", "goldFont.fnt", "GJ_button_01.png", 0.65f);
+        auto btnNo = CCMenuItemSpriteExtra::create(
+            sprNo,
+            this,
+            menu_selector(IaPauseLayer::onConfirmCancelNo)
+        );
+        btnNo->setPosition({ winSize.width * 0.5f + 45.f, winSize.height * 0.74f });
+        btnNo->setVisible(false);
+        menu->addChild(btnNo);
+        fields->m_noCancelBtn = btnNo;
+
         updateControlButtonsPosition();
+        refreshScanUi();
 
         this->schedule(schedule_selector(IaPauseLayer::tickHoldAndDrag), 0.f);
+    }
+
+    void refreshScanUi() {
+        auto* fields = m_fields.self();
+        auto& state = getBotState();
+        auto& analysis = state.analysis;
+
+        bool isScanning = state.aiEnabled && analysis.phase == ScanPhase::Scanning;
+        bool isConfirming = state.aiEnabled && analysis.phase == ScanPhase::CancellingConfirm;
+
+        if (fields->m_statusLabel) {
+            if (isScanning) {
+                int pct = static_cast<int>(analysis.progress * 100.f);
+                fields->m_statusLabel->setString(fmt::format("Analyse rapide... {}%", pct).c_str());
+                fields->m_statusLabel->setVisible(true);
+            } else if (isConfirming) {
+                fields->m_statusLabel->setString("Es-tu sur de vouloir annuler ?");
+                fields->m_statusLabel->setVisible(true);
+            } else {
+                fields->m_statusLabel->setVisible(false);
+            }
+        }
+
+        if (fields->m_cancelBtn) {
+            fields->m_cancelBtn->setVisible(isScanning);
+        }
+        if (fields->m_yesCancelBtn) {
+            fields->m_yesCancelBtn->setVisible(isConfirming);
+        }
+        if (fields->m_noCancelBtn) {
+            fields->m_noCancelBtn->setVisible(isConfirming);
+        }
     }
 
     void updateControlButtonsPosition() {
@@ -453,6 +516,8 @@ class $modify(IaPauseLayer, PauseLayer) {
         auto* fields = m_fields.self();
         auto& state = getBotState();
         if (!fields->m_aiBtn) return;
+
+        refreshScanUi();
 
         if (!isMoveSettingEnabled()) {
             state.moveModeActive = false;
@@ -501,9 +566,39 @@ class $modify(IaPauseLayer, PauseLayer) {
         state.aiEnabled = !state.aiEnabled;
         if (state.aiEnabled) {
             state.attemptInvalidated = true;
+            state.analysis = LevelAnalysis{};
+            state.analysis.phase = ScanPhase::Scanning;
+        } else {
+            state.analysis = LevelAnalysis{};
         }
 
         applyButtonStyle(static_cast<CCMenuItemSpriteExtra*>(sender), state.aiEnabled);
+        refreshScanUi();
+    }
+
+    void onRequestCancel(CCObject*) {
+        auto& state = getBotState();
+        if (state.analysis.phase == ScanPhase::Scanning) {
+            state.analysis.phase = ScanPhase::CancellingConfirm;
+            refreshScanUi();
+        }
+    }
+
+    void onConfirmCancelYes(CCObject*) {
+        auto& state = getBotState();
+        auto* fields = m_fields.self();
+        state.aiEnabled = false;
+        state.analysis = LevelAnalysis{};
+        applyButtonStyle(fields->m_aiBtn, false);
+        refreshScanUi();
+    }
+
+    void onConfirmCancelNo(CCObject*) {
+        auto& state = getBotState();
+        if (state.analysis.phase == ScanPhase::CancellingConfirm) {
+            state.analysis.phase = ScanPhase::Scanning;
+            refreshScanUi();
+        }
     }
 
     void onResetPosition(CCObject*) {
