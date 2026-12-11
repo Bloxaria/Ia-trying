@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
+        target:
           - Win64
           - Android64
     runs-on: ubuntu-latest
@@ -22,9 +22,9 @@ jobs:
         id: build
         uses: geode-sdk/build-geode-mod@main
         with:
-          target: ${{ matrix.platform }}
+          target: ${{ matrix.target }}
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform }}
+          name: ${{ matrix.target }}
           path: ${{ steps.build.outputs.build-output }}
