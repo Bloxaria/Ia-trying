@@ -78,13 +78,20 @@ class $modify(IaPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
-        PlayLayer::resetLevel();
         auto& state = getBotState();
+        if (state.aiHoldingJump) {
+            this->handleButton(false, 1, true);
+        }
+        PlayLayer::resetLevel();
         state.attemptInvalidated = false;
         state.aiHoldingJump = false;
     }
 
     void onQuit() {
+        auto& state = getBotState();
+        if (state.aiHoldingJump) {
+            this->handleButton(false, 1, true);
+        }
         resetLevelSessionState();
         PlayLayer::onQuit();
     }
@@ -101,6 +108,9 @@ class $modify(IaPlayLayer, PlayLayer) {
             state.attemptInvalidated = true;
             runLookaheadAndAct(dt, state.lookaheadSeconds);
         } else {
+            if (state.aiHoldingJump) {
+                this->handleButton(false, 1, true);
+            }
             state.aiHoldingJump = false;
         }
 
@@ -147,9 +157,12 @@ class $modify(IaPlayLayer, PlayLayer) {
         }
 
         if (hazardAhead && (player->m_isOnGround || player->m_isShip)) {
-            player->jump();
+            this->handleButton(true, 1, true);
             state.aiHoldingJump = true;
         } else if (!hazardAhead) {
+            if (state.aiHoldingJump) {
+                this->handleButton(false, 1, true);
+            }
             state.aiHoldingJump = false;
         }
 
