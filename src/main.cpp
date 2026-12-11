@@ -3,11 +3,47 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 using namespace geode::prelude;
 
 namespace {
     constexpr CCPoint DEFAULT_AI_POS = { 0.f, 0.f };
+    constexpr float MIN_LOOKAHEAD_SECONDS = 10.0f;
+
+    enum class BotGamemode {
+        Cube,
+        Ship,
+        Ball,
+        Ufo,
+        Wave,
+        Swing,
+        Orbit
+    };
+
+    enum class ObjectRole {
+        Ignore,
+        Hazard,
+        Orb,
+        Portal
+    };
+
+    struct PlannedAction {
+        float timeUntilTrigger = 999.f; // secondes avant l'action
+        float holdDuration = 0.10f;     // durée d'appui / maintien
+        bool requireGround = true;
+        bool allowAirOrb = false;
+        const char* reason = "hazard";
+    };
+
+    struct MindState {
+        BotGamemode activeMode = BotGamemode::Cube;
+        float horizonSeconds = 20.0f;
+        int scannedObjectsCount = 0;
+        int movingObjectsCount = 0;
+        float nextHazardSeconds = 999.f;
+        std::vector<PlannedAction> queue;
+    };
 
     struct BotState {
         bool aiEnabled = false;
@@ -18,10 +54,12 @@ namespace {
         bool isDraggingButton = false;
         bool moveModeActive = false;
         CCPoint buttonOffset = DEFAULT_AI_POS;
-        float dragStartElapsed = 0.f;
 
-        // État d'input simulé par l'IA
-        bool aiHoldingJump = false;
+        // État d'exécution de l'IA
+        MindState mind;
+        bool aiHoldingInput = false;
+        float currentHoldRemaining = 0.f;
+        float actionCooldown = 0.f;
     };
 
     BotState& getBotState() {
@@ -29,12 +67,31 @@ namespace {
         return state;
     }
 
+    const char* modeToName(BotGamemode mode) {
+        switch (mode) {
+            case BotGamemode::Cube:  return "Cube";
+            case BotGamemode::Ship:  return "Ship";
+            case BotGamemode::Ball:  return "Ball";
+            case BotGamemode::Ufo:   return "UFO";
+            case BotGamemode::Wave:  return "Wave";
+            case BotGamemode::Swing: return "Swing";
+            case BotGamemode::Orbit: return "Orbit";
+        }
+        return "Cube";
+    }
+
     void resetLevelSessionState() {
         auto& state = getBotState();
         state.aiEnabled = false;
         state.moveModeActive = false;
         state.isDraggingButton = false;
-        state.aiHoldingJump = false;
+        state.aiHoldingInput = false;
+        state.currentHoldRemaining = 0.f;
+        state.actionCooldown = 0.f;
+        state.mind.queue.clear();
+        state.mind.scannedObjectsCount = 0;
+        state.mind.movingObjectsCount = 0;
+        state.mind.nextHazardSeconds = 999.f;
     }
 
     void styleAiSprite(ButtonSprite* spr, bool active) {
@@ -63,6 +120,38 @@ namespace {
     bool isMoveSettingEnabled() {
         return Mod::get()->getSettingValue<bool>("move-button");
     }
+
+    ObjectRole classifyRole(GameObject* obj, bool& outIsShipPortal, bool& outIsOrbit) {
+        outIsShipPortal = false;
+        outIsOrbit = false;
+        if (!obj) return ObjectRole::Ignore;
+
+        int id = obj->m_objectID;
+
+        // Portails connus (ex: 12 = Ship)
+        if (id == 12) {
+            outIsShipPortal = true;
+            return ObjectRole::Portal;
+        }
+        if (obj->m_objectType == GameObjectType::InverseGravityPortal ||
+            obj->m_objectType == GameObjectType::NormalGravityPortal) {
+            return ObjectRole::Portal;
+        }
+
+        // Orbes connus (ex: 1333 = orbe rouge, 1594 = orbe vert)
+        if (id == 1333 || id == 1594) {
+            return ObjectRole::Orb;
+        }
+
+        // Dangers / pics / scies
+        if (obj->m_objectType == GameObjectType::Hazard ||
+            obj->m_objectType == GameObjectType::AnimatedHazard ||
+            id == 8 || id == 9 || id == 39 || id == 103) {
+            return ObjectRole::Hazard;
+        }
+
+        return ObjectRole::Ignore;
+    }
 }
 
 class $modify(IaPlayLayer, PlayLayer) {
@@ -74,23 +163,31 @@ class $modify(IaPlayLayer, PlayLayer) {
         state.attemptInvalidated = false;
         state.aiEnabled = false;
         state.moveModeActive = false;
-        state.aiHoldingJump = false;
+        state.aiHoldingInput = false;
+        state.currentHoldRemaining = 0.f;
+        state.actionCooldown = 0.f;
+        state.mind = MindState{};
+        state.mind.horizonSeconds = std::max(state.lookaheadSeconds, MIN_LOOKAHEAD_SECONDS);
         return true;
     }
 
     void resetLevel() {
         auto& state = getBotState();
-        if (state.aiHoldingJump) {
+        if (state.aiHoldingInput) {
             this->handleButton(false, 1, true);
         }
         PlayLayer::resetLevel();
         state.attemptInvalidated = false;
-        state.aiHoldingJump = false;
+        state.aiHoldingInput = false;
+        state.currentHoldRemaining = 0.f;
+        state.actionCooldown = 0.f;
+        state.mind.queue.clear();
+        state.mind.nextHazardSeconds = 999.f;
     }
 
     void onQuit() {
         auto& state = getBotState();
-        if (state.aiHoldingJump) {
+        if (state.aiHoldingInput) {
             this->handleButton(false, 1, true);
         }
         resetLevelSessionState();
@@ -107,12 +204,10 @@ class $modify(IaPlayLayer, PlayLayer) {
         auto& state = getBotState();
         if (state.aiEnabled) {
             state.attemptInvalidated = true;
-            runLookaheadAndAct(dt, state.lookaheadSeconds);
+            syncMode(this->m_player1);
+            buildPlanAndExecute(dt, state.lookaheadSeconds);
         } else {
-            if (state.aiHoldingJump) {
-                this->handleButton(false, 1, true);
-            }
-            state.aiHoldingJump = false;
+            releaseInputIfHolding();
         }
 
         if (state.attemptInvalidated) {
@@ -120,11 +215,63 @@ class $modify(IaPlayLayer, PlayLayer) {
         }
     }
 
-    void runLookaheadAndAct(float dt, float horizonSeconds) {
+    void syncMode(PlayerObject* player) {
+        auto& mind = getBotState().mind;
+        if (!player) return;
+
+        if (player->m_isShip) {
+            mind.activeMode = BotGamemode::Ship;
+        } else if (mind.activeMode != BotGamemode::Orbit) {
+            mind.activeMode = BotGamemode::Cube;
+        }
+    }
+
+    void pushInput(float holdSec) {
+        auto& state = getBotState();
+        if (!state.aiHoldingInput) {
+            this->handleButton(true, 1, true);
+            state.aiHoldingInput = true;
+            log::info("[IA {}] PUSH (hold={:.2f}s, nextHazard={:.2f}s)",
+                modeToName(state.mind.activeMode), holdSec, state.mind.nextHazardSeconds);
+        }
+        state.currentHoldRemaining = std::max(state.currentHoldRemaining, holdSec);
+    }
+
+    void releaseInputIfHolding() {
+        auto& state = getBotState();
+        if (state.aiHoldingInput) {
+            this->handleButton(false, 1, true);
+            state.aiHoldingInput = false;
+            state.currentHoldRemaining = 0.f;
+            log::info("[IA {}] RELEASE", modeToName(state.mind.activeMode));
+        }
+    }
+
+    void buildPlanAndExecute(float dt, float requestedHorizon) {
         auto* player = this->m_player1;
         if (!player) return;
 
         auto& state = getBotState();
+        auto& mind = state.mind;
+
+        if (state.actionCooldown > 0.f) {
+            state.actionCooldown = std::max(0.f, state.actionCooldown - dt);
+        }
+
+        if (state.aiHoldingInput) {
+            state.currentHoldRemaining -= dt;
+            if (state.currentHoldRemaining <= 0.f) {
+                releaseInputIfHolding();
+            }
+        }
+
+        // Toujours anticiper au minimum 10 secondes (20s par défaut)
+        float horizon = std::max(requestedHorizon, MIN_LOOKAHEAD_SECONDS);
+        mind.horizonSeconds = horizon;
+        mind.queue.clear();
+        mind.scannedObjectsCount = 0;
+        mind.movingObjectsCount = 0;
+        mind.nextHazardSeconds = 999.f;
 
         float speedX = std::abs(player->m_playerSpeed);
         if (speedX < 10.f) {
@@ -133,55 +280,95 @@ class $modify(IaPlayLayer, PlayLayer) {
 
         float currentX = player->getPositionX();
         float currentY = player->getPositionY();
-
-        // Prévision sur au moins 10-20s devant le joueur
-        float effectiveHorizon = std::max(horizonSeconds, 10.0f);
-        float lookAheadDist = speedX * effectiveHorizon;
-        float scanEndX = currentX + lookAheadDist;
-
-        // Distance à laquelle le saut doit réellement être déclenché
-        float jumpTriggerMin = 25.f;
-        float jumpTriggerMax = std::max(125.f, speedX * 0.36f);
-
-        bool shouldPressJump = false;
+        float maxScanDist = speedX * horizon;
 
         if (this->m_objects) {
             for (auto* obj : CCArrayExt<GameObject*>(this->m_objects)) {
                 if (!obj) continue;
+                mind.scannedObjectsCount++;
 
                 float ox = obj->getPositionX();
-                if (ox < currentX || ox > scanEndX) continue;
-
                 float oy = obj->getPositionY();
-                if (std::abs(oy - currentY) > 95.f) continue;
 
-                int objID = obj->m_objectID;
-                bool isSpikeOrHazard =
-                    obj->m_objectType == GameObjectType::Hazard ||
-                    obj->m_objectType == GameObjectType::AnimatedHazard ||
-                    objID == 8 || objID == 9 || objID == 39 || objID == 103;
+                // Estimation d'un éventuel déplacement d'objet (move trigger / mouvement continu)
+                float velX = obj->m_obVelocityX;
+                float velY = obj->m_obVelocityY;
+                if (std::abs(velX) > 0.01f || std::abs(velY) > 0.01f) {
+                    mind.movingObjectsCount++;
+                }
 
-                if (!isSpikeOrHazard) continue;
+                // Distance approximative à l'impact en tenant compte d'un mouvement horizontal
+                float relSpeed = speedX - velX;
+                if (relSpeed < 40.f) {
+                    relSpeed = speedX;
+                }
 
                 float distX = ox - currentX;
-                if (distX >= jumpTriggerMin && distX <= jumpTriggerMax) {
-                    shouldPressJump = true;
-                    break;
+                if (distX < -15.f || distX > maxScanDist) continue;
+
+                float etaSeconds = std::max(0.f, distX / relSpeed);
+                float predictedY = oy + (velY * etaSeconds);
+
+                bool isShipPortal = false;
+                bool isOrbit = false;
+                ObjectRole role = classifyRole(obj, isShipPortal, isOrbit);
+                if (role == ObjectRole::Ignore) continue;
+
+                if (role == ObjectRole::Portal) {
+                    if (isShipPortal && etaSeconds <= 3.0f) {
+                        mind.activeMode = BotGamemode::Ship;
+                    } else if (isOrbit && etaSeconds <= 3.0f) {
+                        mind.activeMode = BotGamemode::Orbit;
+                    }
+                    continue;
+                }
+
+                if (std::abs(predictedY - currentY) > 125.f) continue;
+
+                if (role == ObjectRole::Hazard) {
+                    mind.nextHazardSeconds = std::min(mind.nextHazardSeconds, etaSeconds);
+
+                    // Fenêtre d'exécution juste avant l'obstacle (adaptée à la vitesse)
+                    float jumpLeadDist = std::clamp(speedX * 0.28f, 55.f, 135.f);
+                    if (distX >= 18.f && distX <= jumpLeadDist) {
+                        PlannedAction act;
+                        act.timeUntilTrigger = etaSeconds;
+                        act.holdDuration = (mind.activeMode == BotGamemode::Ship) ? 0.18f : 0.11f;
+                        act.requireGround = (mind.activeMode == BotGamemode::Cube);
+                        act.allowAirOrb = false;
+                        act.reason = "hazard";
+                        mind.queue.push_back(act);
+                    }
+                } else if (role == ObjectRole::Orb) {
+                    float orbLeadDist = std::clamp(speedX * 0.25f, 45.f, 120.f);
+                    if (distX >= 15.f && distX <= orbLeadDist) {
+                        PlannedAction act;
+                        act.timeUntilTrigger = etaSeconds;
+                        act.holdDuration = 0.10f;
+                        act.requireGround = false;
+                        act.allowAirOrb = true;
+                        act.reason = "orb";
+                        mind.queue.push_back(act);
+                    }
                 }
             }
         }
 
-        if (shouldPressJump && player->m_isOnGround) {
-            if (!state.aiHoldingJump) {
-                this->handleButton(true, 1, true);
-                state.aiHoldingJump = true;
-            }
-        } else if (!shouldPressJump && state.aiHoldingJump) {
-            this->handleButton(false, 1, true);
-            state.aiHoldingJump = false;
-        }
+        std::sort(mind.queue.begin(), mind.queue.end(), [](const PlannedAction& a, const PlannedAction& b) {
+            return a.timeUntilTrigger < b.timeUntilTrigger;
+        });
 
-        (void)dt;
+        if (!mind.queue.empty() && state.actionCooldown <= 0.f) {
+            const auto& nextAct = mind.queue.front();
+            bool canAct = true;
+            if (nextAct.requireGround && !nextAct.allowAirOrb && mind.activeMode == BotGamemode::Cube) {
+                canAct = player->m_isOnGround;
+            }
+            if (canAct) {
+                pushInput(nextAct.holdDuration);
+                state.actionCooldown = 0.12f;
+            }
+        }
     }
 
     void blockProgressionSave() {
