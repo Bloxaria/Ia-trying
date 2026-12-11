@@ -1,6 +1,9 @@
 {
   "geode": "6.0.0",
-  "gd": "2.2091",
+  "gd": {
+    "win": "2.2091",
+    "android": "2.2091"
+  },
   "version": "v1.0.0",
   "id": "hxnaksoo.ia-trying",
   "name": "Ia trying",
