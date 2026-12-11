@@ -29,8 +29,8 @@ namespace {
     };
 
     struct PlannedAction {
-        float timeUntilTrigger = 999.f; // secondes avant l'action
-        float holdDuration = 0.10f;     // durée d'appui / maintien
+        float timeUntilTrigger = 999.f;
+        float holdDuration = 0.10f;
         bool requireGround = true;
         bool allowAirOrb = false;
         const char* reason = "hazard";
@@ -50,12 +50,10 @@ namespace {
         bool attemptInvalidated = false;
         float lookaheadSeconds = 20.0f;
 
-        // Déplacement du bouton IA
         bool isDraggingButton = false;
         bool moveModeActive = false;
         CCPoint buttonOffset = DEFAULT_AI_POS;
 
-        // État d'exécution de l'IA
         MindState mind;
         bool aiHoldingInput = false;
         float currentHoldRemaining = 0.f;
@@ -128,7 +126,6 @@ namespace {
 
         int id = obj->m_objectID;
 
-        // Portails connus (ex: 12 = Ship)
         if (id == 12) {
             outIsShipPortal = true;
             return ObjectRole::Portal;
@@ -138,12 +135,10 @@ namespace {
             return ObjectRole::Portal;
         }
 
-        // Orbes connus (ex: 1333 = orbe rouge, 1594 = orbe vert)
         if (id == 1333 || id == 1594) {
             return ObjectRole::Orb;
         }
 
-        // Dangers / pics / scies
         if (obj->m_objectType == GameObjectType::Hazard ||
             obj->m_objectType == GameObjectType::AnimatedHazard ||
             id == 8 || id == 9 || id == 39 || id == 103) {
@@ -265,7 +260,6 @@ class $modify(IaPlayLayer, PlayLayer) {
             }
         }
 
-        // Toujours anticiper au minimum 10 secondes (20s par défaut)
         float horizon = std::max(requestedHorizon, MIN_LOOKAHEAD_SECONDS);
         mind.horizonSeconds = horizon;
         mind.queue.clear();
@@ -290,14 +284,9 @@ class $modify(IaPlayLayer, PlayLayer) {
                 float ox = obj->getPositionX();
                 float oy = obj->getPositionY();
 
-                // Estimation d'un éventuel déplacement d'objet (move trigger / mouvement continu)
-                float velX = obj->m_obVelocityX;
-                float velY = obj->m_obVelocityY;
-                if (std::abs(velX) > 0.01f || std::abs(velY) > 0.01f) {
-                    mind.movingObjectsCount++;
-                }
+                float velX = 0.f;
+                float velY = 0.f;
 
-                // Distance approximative à l'impact en tenant compte d'un mouvement horizontal
                 float relSpeed = speedX - velX;
                 if (relSpeed < 40.f) {
                     relSpeed = speedX;
@@ -328,7 +317,6 @@ class $modify(IaPlayLayer, PlayLayer) {
                 if (role == ObjectRole::Hazard) {
                     mind.nextHazardSeconds = std::min(mind.nextHazardSeconds, etaSeconds);
 
-                    // Fenêtre d'exécution juste avant l'obstacle (adaptée à la vitesse)
                     float jumpLeadDist = std::clamp(speedX * 0.28f, 55.f, 135.f);
                     if (distX >= 18.f && distX <= jumpLeadDist) {
                         PlannedAction act;
@@ -422,7 +410,6 @@ class $modify(IaPauseLayer, PauseLayer) {
         menu->addChild(btn);
         fields->m_aiBtn = btn;
 
-        // Bouton R : remet le déplacement à la position de base du mod
         auto sprR = ButtonSprite::create("R", "goldFont.fnt", "GJ_button_01.png", 0.75f);
         auto btnR = CCMenuItemSpriteExtra::create(
             sprR,
@@ -434,7 +421,6 @@ class $modify(IaPauseLayer, PauseLayer) {
         menu->addChild(btnR);
         fields->m_resetBtn = btnR;
 
-        // Bouton X : valide / quitte le mode déplacement
         auto sprX = ButtonSprite::create("X", "goldFont.fnt", "GJ_button_04.png", 0.75f);
         if (sprX) {
             sprX->setColor({ 255, 90, 90 });
