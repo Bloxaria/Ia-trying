@@ -128,7 +128,6 @@ namespace {
         if (mult <= 0.05f) {
             mult = 1.0f;
         }
-        // Dans GD, m_playerSpeed est un multiplicateur (~0.7 à ~1.6)
         return BASE_SPEED_1X * mult;
     }
 
@@ -138,15 +137,27 @@ namespace {
         return rect.size.width > 0.1f && rect.size.height > 0.1f;
     }
 
-    bool isLethalHitboxObject(GameObject* obj) {
-        if (!obj || !hasHitbox(obj)) return false;
+    bool isOrbObject(GameObject* obj) {
+        if (!obj) return false;
+        switch (obj->m_objectID) {
+            case 36:   // Yellow orb
+            case 84:   // Pink orb
+            case 141:  // Red orb
+            case 1022: // Green orb
+            case 1333: // Blue / gravity orb
+            case 1594: // Black orb
+            case 1704: // Dash orb
+            case 1751: // Green dash orb
+                return true;
+            default:
+                return false;
+        }
+    }
 
-        // Exclure les orbes/portails/décorations non létaux
-        if (obj->m_objectType == GameObjectType::Decoration ||
-            obj->m_objectType == GameObjectType::YellowJumpPad ||
-            obj->m_objectType == GameObjectType::PinkJumpPad ||
-            obj->m_objectType == GameObjectType::RedJumpPad ||
-            obj->m_objectType == GameObjectType::GravityPad) {
+    bool isLethalHitboxObject(GameObject* obj) {
+        if (!obj || !hasHitbox(obj) || isOrbObject(obj)) return false;
+
+        if (obj->m_objectType == GameObjectType::Decoration) {
             return false;
         }
 
@@ -165,19 +176,8 @@ namespace {
                isLethalHitboxObject(obj);
     }
 
-    bool isOrbObject(GameObject* obj) {
-        if (!obj) return false;
-        return obj->m_objectType == GameObjectType::YellowJumpOrb ||
-               obj->m_objectType == GameObjectType::PinkJumpOrb ||
-               obj->m_objectType == GameObjectType::RedJumpOrb ||
-               obj->m_objectType == GameObjectType::GravityOrb ||
-               obj->m_objectType == GameObjectType::GreenOrb ||
-               obj->m_objectType == GameObjectType::DashOrb ||
-               obj->m_objectID == 1333 || obj->m_objectID == 1594;
-    }
-
     bool isShipPortalObject(GameObject* obj) {
-        return obj && (obj->m_objectID == 12 || obj->m_objectType == GameObjectType::ShipPortal);
+        return obj && obj->m_objectID == 12;
     }
 }
 
@@ -265,7 +265,6 @@ class $modify(IaPlayLayer, PlayLayer) {
                 analysis.detectedMode = BotGamemode::Ship;
             }
 
-            // Inclure les objets légèrement derrière le joueur pour couvrir le début de saut
             if (ox + halfW < playerX - 20.f || ox - halfW > playerX + maxHorizonDist) continue;
             if (std::abs(oy - playerY) > 160.f) continue;
 
@@ -345,7 +344,6 @@ class $modify(IaPlayLayer, PlayLayer) {
         float px = player->getPositionX();
         float speedX = estimateHorizontalSpeed(player);
 
-        // Rescanne régulièrement quand le joueur avance pour garder l'horizon à jour
         if (analysis.phase == ScanPhase::Idle ||
             analysis.phase == ScanPhase::Scanning ||
             std::abs(px - analysis.lastScanX) > speedX * 3.0f) {
@@ -366,7 +364,6 @@ class $modify(IaPlayLayer, PlayLayer) {
         for (auto& mv : analysis.moves) {
             if (mv.executed) continue;
             if (px >= mv.startX && px <= mv.endX) {
-                // En Cube, on saute si au sol ; si on est déjà très proche de l'obstacle, on tente quand même
                 bool nearObstacle = (px >= mv.endX - 35.f);
                 bool okGround = !mv.requireGround || player->m_isOnGround || nearObstacle;
                 if (okGround && state.actionCooldown <= 0.f) {
